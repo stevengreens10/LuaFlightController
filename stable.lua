@@ -1,5 +1,7 @@
 local tanks = require("tanks")
 local PID = require("pid")
+local link = require("link")   -- shared bridge to the touch console
+local gui = require("gui")     -- builds the console UI; run in the background below
 monitors = { peripheral.find("monitor") }
 gimbal = peripheral.wrap("gimbal_sensor_1")
 FL1 = peripheral.wrap("ion_thruster_28")
@@ -49,54 +51,67 @@ local altCap = 3
 
 local hoverThrust = (((sublevel.getMass() * 11) / 8) / 30000) * 15
 
+-- Gains (kp/ki/kd) are not set here -- they are loaded from the saved config
+-- by the console and pushed in via link.command.pids before the first loop.
+-- Only the controller structure (output clamps, scale, angular flag) lives here.
 local rollPID = PID.new({
-    kp = 1,
-    ki = 0.000,
-    kd = 0.5,
     scale = 1,
     minOutput = -stableCap,
     maxOutput = stableCap
 })
 local pitchPID = PID.new({
-    kp = 3,
-    ki = 0.00,
-    kd = 2,
     scale = 1,
     minOutput = -stableCap,
     maxOutput = stableCap
 })
 local altPID = PID.new({
-    kp = 0.5,
-    ki = 0.00,
-    kd = 1.5,
     scale = 1,
     minOutput = -altCap,
     maxOutput = altCap
 })
 local lateralPosPID = PID.new({
-    kp = 1,
-    ki = 0.00,
-    kd = 0.4,
     scale = 1,
     minOutput = -15,
     maxOutput = 15
 })
 local longPosPID = PID.new({
-    kp = 1,
-    ki = 0.00,
-    kd = 0.4,
     scale = 1,
     minOutput = -15,
     maxOutput = 15
 })
 local headingPID = PID.new({
-    kp = 1,
-    ki = 0.00,
-    kd = 0.6,
     minOutput = -8,
     maxOutput = 8,
     angularPID = true
 })
+
+-- Maps the console's loop names to the live controllers above.
+local guiPids = {
+    roll = rollPID, pitch = pitchPID, alt = altPID,
+    lateral = lateralPosPID, longitudinal = longPosPID, heading = headingPID,
+}
+local appliedPidEpoch = -1
+
+-- Pull the latest commands from the touch console (PID gains + autopilot).
+local function applyGuiCommands()
+    local cmd = link.command
+
+    -- Adopt new PID gains only when the console bumps the epoch.
+    if cmd.pidEpoch ~= appliedPidEpoch then
+        for name, ctrl in pairs(guiPids) do
+            local g = cmd.pids[name]
+            if g then ctrl.kp, ctrl.ki, ctrl.kd = g.p, g.i, g.d end
+        end
+        appliedPidEpoch = cmd.pidEpoch
+    end
+
+    -- Engage autopilot toward the selected waypoint (needs both flag + target).
+    autopilot = cmd.autopilot and cmd.target ~= nil
+    if autopilot then
+        xHold, zHold = cmd.target.x, cmd.target.z
+        altHold      = cmd.target.y
+    end
+end
 
 function monitorClear()
     do return end
@@ -195,6 +210,8 @@ end
 
 function flightLoop()
     while true do
+
+        applyGuiCommands()
 
         term.clear()
         term.setCursorPos(1, 1)
@@ -394,6 +411,17 @@ function flightLoop()
         log(string.format("Position: (%.2f, %.2f, %.2f)", x, y, z))
         log(string.format("Loop time: %.3f", dt))
 
+        -- push telemetry to the touch console
+        link.telemetry.thrusters.fp   = clamp(FLVal, 0, 15)
+        link.telemetry.thrusters.fs   = clamp(FRVal, 0, 15)
+        link.telemetry.thrusters.ap   = clamp(BLVal, 0, 15)
+        link.telemetry.thrusters.as   = clamp(BRVal, 0, 15)
+        link.telemetry.thrusters.vert = clamp(round(initThrust), 0, 15)
+        link.telemetry.fuelPct   = (T and T.capacity and T.capacity > 0) and (T.total / T.capacity * 100) or 0
+        link.telemetry.drainRate = (T and T.drainRate) or 0
+        link.telemetry.pitch     = pitch
+        link.telemetry.roll      = roll
+
         tasks = {
             function()
                 xtemp,ytemp,ztemp = gps.locate()
@@ -433,4 +461,4 @@ function flightLoop()
     end
 end
 
-parallel.waitForAll(tanks.measure, mainLoop)
+parallel.waitForAll(tanks.measure, mainLoop, gui.run)

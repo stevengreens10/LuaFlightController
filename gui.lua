@@ -26,13 +26,13 @@
 ]]
 
 local basalt = require("basalt")
+local link = require("link")       -- shared bridge to the flight controller
 local monitor = peripheral.find("monitor")
 
 local CONFIG_PATH = "flight_console.cfg"
 
 -- ----------------------------------------------------------------------------
--- Telemetry model (dummy). Replace the schedule loop near the bottom with real
--- reads from your control loop.
+-- Display model. Fed each tick from link.telemetry by refreshFromTelemetry().
 -- ----------------------------------------------------------------------------
 local thrusterGroups = {           -- power levels 0-16
     { name = "Fore-Port", level = 11 },
@@ -45,23 +45,10 @@ local thrusterGroups = {           -- power levels 0-16
 local tank = { fillPct = 78, drainRate = 2.4 }   -- % and mB/t (dummy)
 local attitude = { pitch = 0.0, roll = 0.0 }     -- degrees
 
--- First-run defaults; overwritten by the saved config if one exists.
-local DEFAULT_WAYPOINTS = {
-    { name = "HANGAR",      x = 128,   y = 20,  z = -340 },
-}
-
 local PID_ORDER = { "roll", "pitch", "alt", "lateral", "longitudinal", "heading" }
 local PID_NAMES = {
     alt = "Altitude", roll = "Roll", pitch = "Pitch",
     heading = "Heading", lateral = "Lateral", longitudinal = "Longitud.",
-}
-local DEFAULT_PIDS = {
-    roll         = { p = 1.0, i = 0.00, d = 0.5 },
-    pitch        = { p = 3, i = 0.00, d = 2 },
-    alt          = { p = 0.5, i = 0.00, d = 1.5 },
-    lateral      = { p = 0.40, i = 0.00, d = 0.40 },
-    longitudinal = { p = 0.40, i = 0.00, d = 0.40 },
-    heading      = { p = 0.30, i = 0.00, d = 0.6 },
 }
 
 local selectedIndex = nil   -- autopilot destination index
@@ -83,6 +70,12 @@ local function round2(v) return math.floor(v * 100 + 0.5) / 100 end
 
 local pidSaved, pidLive, waypoints, savedWaypoints
 
+local function writeConfigData(data)
+    local f = fs.open(CONFIG_PATH, "w")
+    f.write(textutils.serialize(data))
+    f.close()
+end
+
 local function loadConfig()
     if not fs.exists(CONFIG_PATH) then return nil end
     local f = fs.open(CONFIG_PATH, "r")
@@ -92,31 +85,47 @@ local function loadConfig()
     return (type(data) == "table") and data or nil
 end
 
+-- Written only when no config file exists yet: neutral gains (P=D=1, I=0) and
+-- no destinations. Everything the console runs with otherwise comes from disk.
+local function blankConfig()
+    local pids = {}
+    for _, k in ipairs(PID_ORDER) do pids[k] = { p = 1, i = 0, d = 1 } end
+    return { pids = pids, waypoints = {} }
+end
+
 do
-    local saved = loadConfig() or {}
+    local saved = loadConfig()
+    if not saved then
+        saved = blankConfig()
+        writeConfigData(saved)
+    end
+
     pidSaved = {}
     for _, k in ipairs(PID_ORDER) do
         local s = saved.pids and saved.pids[k]
         if type(s) == "table" then
-            pidSaved[k] = { p = tonumber(s.p) or 0, i = tonumber(s.i) or 0, d = tonumber(s.d) or 0 }
+            pidSaved[k] = { p = tonumber(s.p) or 1, i = tonumber(s.i) or 0, d = tonumber(s.d) or 1 }
         else
-            pidSaved[k] = deepCopy(DEFAULT_PIDS[k])
+            pidSaved[k] = { p = 1, i = 0, d = 1 }
         end
     end
     pidLive = deepCopy(pidSaved)
 
-    if type(saved.waypoints) == "table" and #saved.waypoints > 0 then
-        waypoints = deepCopy(saved.waypoints)
-    else
-        waypoints = deepCopy(DEFAULT_WAYPOINTS)
-    end
+    waypoints = (type(saved.waypoints) == "table") and deepCopy(saved.waypoints) or {}
     savedWaypoints = deepCopy(waypoints)
 end
 
 local function saveConfig()
-    local f = fs.open(CONFIG_PATH, "w")
-    f.write(textutils.serialize({ pids = pidSaved, waypoints = savedWaypoints }))
-    f.close()
+    writeConfigData({ pids = pidSaved, waypoints = savedWaypoints })
+end
+
+-- Publish the saved gains to the flight controller. Bumping pidEpoch tells
+-- stable.lua to adopt them on its next loop.
+local function pushPids()
+    for _, k in ipairs(PID_ORDER) do
+        link.command.pids[k] = { p = pidSaved[k].p, i = pidSaved[k].i, d = pidSaved[k].d }
+    end
+    link.command.pidEpoch = link.command.pidEpoch + 1
 end
 
 -- ----------------------------------------------------------------------------
@@ -198,7 +207,7 @@ local tankBar = statusTab:addProgressBar({
     progressColor = colors.lime, background = colors.gray, showPercentage = true,
 })
 local drainLabel = statusTab:addLabel({
-    x = 2, y = 12, text = string.format("Drain rate: %.1f mB/t", tank.drainRate),
+    x = 2, y = 12, text = string.format("Drain rate: %.2f B/s", tank.drainRate),
     foreground = colors.white,
 })
 
@@ -215,7 +224,7 @@ local function refreshStatus()
     if tank.fillPct <= 15 then tankBar:setProgressColor(colors.red)
     elseif tank.fillPct <= 35 then tankBar:setProgressColor(colors.orange)
     else tankBar:setProgressColor(colors.lime) end
-    drainLabel:setText(string.format("Drain rate: %.1f mB/t", tank.drainRate))
+    drainLabel:setText(string.format("Drain rate: %.2f B/s", tank.drainRate))
 end
 
 -- ============================================================================
@@ -380,6 +389,15 @@ updateToggle = function()
     else
         toggleBtn:setText(" AUTOPILOT: OFF "); toggleBtn:setBackground(colors.gray); toggleBtn:setForeground(colors.white)
         statusLabel:setText("STANDBY"); statusLabel:setForeground(colors.lightGray)
+    end
+
+    -- push engage state + destination to the flight controller
+    if autopilotOn and selectedIndex and waypoints[selectedIndex] then
+        local wp = waypoints[selectedIndex]
+        link.command.target    = { x = wp.x, y = wp.y, z = wp.z }
+        link.command.autopilot = true
+    else
+        link.command.autopilot = false
     end
 end
 
@@ -722,31 +740,43 @@ pidSaveBtn = tuneTab:addButton({ x = 12, y = 16, width = 8, height = 1, text = "
     if not selectedPid then return end
     pidSaved[selectedPid] = { p = pidLive[selectedPid].p, i = pidLive[selectedPid].i, d = pidLive[selectedPid].d }
     saveConfig()
+    pushPids()                  -- apply the new gains to the live control loop
     refreshPidList(); refreshPidEditor()
-    -- HOOK: push pidSaved[selectedPid] = {p,i,d} into your live control loop here.
 end)
 
 refreshPidList(); refreshPidSteps(); refreshPidEditor()
 
 -- ============================================================================
--- Live telemetry (DUMMY)
+-- Live telemetry bridge
 -- ============================================================================
-refreshStatus()
-refreshAttitude()
+local function refreshFromTelemetry()
+    local t = link.telemetry
+    thrusterGroups[1].level = t.thrusters.fp
+    thrusterGroups[2].level = t.thrusters.fs
+    thrusterGroups[3].level = t.thrusters.ap
+    thrusterGroups[4].level = t.thrusters.as
+    thrusterGroups[5].level = t.thrusters.vert
+    tank.fillPct   = t.fuelPct
+    tank.drainRate = t.drainRate
+    attitude.pitch = t.pitch
+    attitude.roll  = t.roll
+    refreshStatus()
+    refreshAttitude()
+end
 
-basalt.schedule(function()
-    while true do
-        sleep(0.5)
-        for _, g in ipairs(thrusterGroups) do
-            g.level = math.max(0, math.min(16, g.level + math.random(-1, 1)))
+pushPids()                  -- seed the flight loop with the GUI's saved gains
+refreshFromTelemetry()
+
+-- Launched in the background by stable.lua. Pumps telemetry into the widgets
+-- and then hands control to Basalt's event loop (blocking).
+local function run()
+    basalt.schedule(function()
+        while true do
+            sleep(0.2)
+            refreshFromTelemetry()
         end
-        tank.drainRate = math.max(0, tank.drainRate + math.random(-10, 10) / 10)
-        tank.fillPct   = math.max(0, math.min(100, tank.fillPct - tank.drainRate * 0.1))
-        attitude.pitch = math.max(-30, math.min(30, attitude.pitch + math.random(-30, 30) / 10))
-        attitude.roll  = math.max(-45, math.min(45, attitude.roll  + math.random(-40, 40) / 10))
-        refreshStatus()
-        refreshAttitude()
-    end
-end)
+    end)
+    basalt.run()
+end
 
-basalt.run()
+return { run = run }

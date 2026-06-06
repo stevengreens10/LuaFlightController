@@ -17,7 +17,8 @@ local PROGRAMS = {
     pid             = "r1CmNsA0",
     gui             = "f8Nh8uy7",
     update          = "4zATYPWY",
-    tanks          = "TKm4wCg2"
+    tanks           = "TKm4wCg2",
+    link            = "Wt2qGuBQ"
 }
 
 local args = { ... }
