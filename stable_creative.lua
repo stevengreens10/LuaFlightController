@@ -1,0 +1,434 @@
+--local tanks = require("tanks")
+local PID = require("pid")
+monitors = { peripheral.find("monitor") }
+gimbal = peripheral.wrap("gimbal_sensor_2")
+FL1 = peripheral.wrap("thruster_6")
+FL2 = peripheral.wrap("thruster_7")
+FL = { FL1, FL2 }
+FR1 = peripheral.wrap("thruster_12")
+FR2 = peripheral.wrap("thruster_14")
+FR = {FR1, FR2}
+BR1 = peripheral.wrap("thruster_10")
+BR2 = peripheral.wrap("thruster_11")
+BR = {BR1, BR2}
+BL1 = peripheral.wrap("thruster_8")
+BL2 = peripheral.wrap("thruster_9")
+BL = {BL1, BL2}
+
+steerFL = peripheral.wrap("thruster_1")
+steerFR = peripheral.wrap("thruster_5")
+steerBR = peripheral.wrap("thruster_13")
+steerBL = peripheral.wrap("thruster_0")
+
+go1 = peripheral.wrap("thruster_2")
+go2 = peripheral.wrap("thruster_3")
+go3 = peripheral.wrap("thruster_4")
+go = {go1, go2, go3}
+
+retro1 = peripheral.wrap("ion_thruster_99")
+retro2 = peripheral.wrap("ion_thruster_100")
+retro3 = peripheral.wrap("ion_thruster_101")
+retro4 = peripheral.wrap("ion_thruster_102")
+
+retro = {retro1, retro2, retro3, retro4}
+
+altSensor = peripheral.wrap("altitude_sensor_2")
+steerRelay = peripheral.wrap("redstone_relay_11")
+controlRelay = peripheral.wrap("redstone_relay_7")
+altRelay = peripheral.wrap("redstone_relay_10")
+autopilotNavTable = peripheral.wrap("navigation_table_2")
+bearingNavTable = peripheral.wrap("navigation_table_3")
+
+longVel = peripheral.wrap("velocity_sensor_3")
+altVel = peripheral.wrap("velocity_sensor_4")
+lateralVel = peripheral.wrap("velocity_sensor_5")
+
+x,y,z = gps.locate()
+
+local stableCap = 3
+local altCap = 3
+
+local hoverThrust = 8
+
+local rollPID = PID.new({
+    kp = 1,
+    ki = 0.000,
+    kd = 0.5,
+    scale = 1,
+    minOutput = -stableCap,
+    maxOutput = stableCap
+})
+local pitchPID = PID.new({
+    kp = 3,
+    ki = 0.00,
+    kd = 2,
+    scale = 1,
+    minOutput = -stableCap,
+    maxOutput = stableCap
+})
+local altPID = PID.new({
+    kp = 0.5,
+    ki = 0.00,
+    kd = 1.5,
+    minOutput = -altCap,
+    maxOutput = altCap
+})
+
+local longPosPID = PID.new({
+    kp = 1.3,
+    ki = 0.00,
+    kd = 2,
+    minOutput = -15,
+    maxOutput = 15
+})
+
+local lateralPosPID = PID.new({
+    kp = 0.8,
+    ki = 0.00,
+    kd = 1,
+    minOutput = -8,
+    maxOutput = 8
+})
+local headingPID = PID.new({
+    kp = 0.3,
+    ki = 0.00,
+    kd = 0.6,
+    minOutput = -8,
+    maxOutput = 8,
+    angularPID = true
+})
+
+function monitorClear()
+    for _,v in ipairs(monitors) do
+        v.clear()
+        v.setCursorPos(1, 1)
+    end
+    monitorCursorY = 1
+end
+function clamp(thrust, min, max)
+    return math.min(math.max(thrust, min), max)
+end
+function round(num)
+    return math.floor(num + 0.5)
+end
+function map(frac, min, max)
+    return min + (frac * (max-min))
+end
+function log(s)
+    print(s)
+    for _, monitor in ipairs(monitors) do
+        monitor.setCursorPos(1, monitorCursorY)
+        monitor.write(s)
+    end
+    monitorCursorY = monitorCursorY + 1
+end
+function hasAltInput()
+    return upInp > 0 or downInp > 0
+end
+function hasSteerInput()
+    return leftSteer > 0 or rightSteer > 0
+end
+function hasPosInput()
+    return leftLateral > 0 or rightLateral > 0 or
+            accelerate > 0 or brake > 0
+end
+local function multiplyMatrices(matrixA, matrixB)
+    local rowsA = #matrixA
+    local colsA = #matrixA[1]
+    local colsB = #matrixB[1]
+
+    local result = {}
+    for i = 1, rowsA do
+        result[i] = {}
+        for j = 1, colsB do
+            local sum = 0
+            for k = 1, colsA do
+                sum = sum + matrixA[i][k] * matrixB[k][j]
+            end
+            result[i][j] = sum
+        end
+    end
+    return result
+end
+local function angleDelta(a, b)
+    local d = (a - b) % 360
+    if d > 180 then d = d - 360 end
+    return d
+end
+local function getHeadingRad()
+    return math.atan(-z, -x) - angleFromOrigin
+end
+local function getHeadingDeg()
+    local hRad = getHeadingRad()
+    return (math.deg(hRad) + 90) % 360
+end
+
+local dt = 0.050
+local altHold = altSensor.getHeight()
+manualAlt = false
+manualPos = false
+manualRot = false
+velocityThreshold = 5
+rotVelocityThreshold = 5
+x, y, z = gps.locate()
+lateralError, longError = 0,0
+xHold, zHold = x,z
+angleFromOrigin = bearingNavTable.getRelativeAngleRad()
+headingRad = getHeadingRad()
+headingDeg = getHeadingDeg()
+headingHold = headingDeg()
+autopilot = false
+
+rotStable = true
+posStable = true
+
+function mainLoop()
+    while true do
+        _, err = pcall(flightLoop)
+        log("Ran into error")
+        log(err)
+        sleep(3)
+    end
+end
+
+function flightLoop()
+    while true do
+
+        term.clear()
+        term.setCursorPos(1, 1)
+        monitorClear()
+
+        log(string.format("Target: (%.2f, %.2f)", xHold, zHold))
+        log(string.format("TarErr: (%.2f, %.2f)", lateralError, longError))
+
+        local startTime = os.clock()
+        local angles = gimbal.getAngles()
+        local roll = angles[1]
+        local pitch = angles[2]
+        local alt = altSensor.getHeight()
+        angleFromOrigin = bearingNavTable.getRelativeAngleRad()
+        lastHeading = headingDeg
+        headingRad = getHeadingRad()
+        headingDeg = getHeadingDeg()
+
+        goVal = 0
+        retroVal = 0
+        steerFLVal = 0
+        steerBLVal = 0
+        steerFRVal = 0
+        steerBRVal = 0
+
+        local powered = controlRelay.getInput("front")
+        leftLateral = controlRelay.getAnalogInput("left")
+        rightLateral = controlRelay.getAnalogInput("right")
+        leftSteer = map(steerRelay.getAnalogInput("left")/15, 0, 3)
+        rightSteer = map(steerRelay.getAnalogInput("right")/15, 0, 3)
+        accelerate = steerRelay.getAnalogInput("back")
+        brake = steerRelay.getAnalogInput("top")
+        upInp = altRelay.getAnalogInput("left")
+        downInp = altRelay.getAnalogInput("right")
+
+        lateralVelocity = lateralVel.getVelocity()
+        longVelocity = longVel.getVelocity()
+        rotVelocity = angleDelta(headingDeg,lastHeading) / dt
+
+        -- ALTITUDE CONTROL
+        if hasAltInput() then
+            manualAlt = true
+            if upInp > 0 then
+                altThrust = 3
+            else
+                altThrust = -3
+            end
+        else
+            altVelocity = altVel.getVelocity()
+            belowAltVelThreshold = math.abs(altVelocity) < velocityThreshold
+            if manualAlt and belowAltVelThreshold then
+                altHold = alt
+                manualAlt = false
+            end
+            if belowAltVelThreshold then
+                altThrust = altPID:update(altHold, alt, dt)
+            else
+                altThrust = -2 * (altVelocity/math.abs(altVelocity))
+            end
+        end
+
+        -- ROTATIONAL CONTROL
+        if hasSteerInput() then
+            manualRot = true
+
+            steerFLVal = rightSteer
+            steerFRVal = leftSteer
+            steerBRVal = rightSteer
+            steerBLVal = leftSteer
+        elseif rotStable then
+            belowRotVelThreshold = math.abs(rotVelocity) < rotVelocityThreshold
+
+            -- Update heading hold if below speed threshold and not autopilot
+            if manualRot and belowRotVelThreshold and not autopilot then
+                headingHold = headingDeg
+                manualRot = false
+            end
+
+            -- Attempt to hold rotation if going slow, or on autopilot
+            if belowRotVelThreshold or autopilot then
+                headingThrust = headingPID:update(headingHold, headingDeg, dt)
+
+                log(string.format("Heading thrust: %.2f", headingThrust))
+
+                steerFLVal = steerFLVal + headingThrust
+                steerBLVal = steerBLVal - headingThrust
+                steerFRVal = steerFRVal - headingThrust
+                steerBRVal = steerBRVal + headingThrust
+
+            else
+                -- Otherwise apply braking forces to slow rotation
+                rotVelSign = rotVelocity/math.abs(rotVelocity)
+                steerFLVal = steerFLVal - (8 * rotVelSign)
+                steerBLVal = steerBLVal + (8 * rotVelSign)
+                steerFRVal = steerFRVal + (8 * rotVelSign)
+                steerBRVal = steerBRVal - (8 * rotVelSign)
+            end
+        end
+
+        -- POSITIONAL CONTROL
+        if hasPosInput() then
+            manualPos = true
+
+            steerFLVal = rightLateral
+            steerBLVal = rightLateral
+            steerFRVal = leftLateral
+            steerBRVal = leftLateral
+
+            goVal = accelerate
+            retroVal = brake
+        elseif posStable then
+            belowVelThreshold = math.abs(lateralVelocity) < velocityThreshold and math.abs(longVelocity) < velocityThreshold
+            -- Update position hold if below speed threshold and not autopilot
+            if manualPos and belowVelThreshold and not autopilot then
+                if x ~= nil and z ~= nil then
+                    xHold = x
+                    zHold = z
+                    manualPos = false
+                end
+            end
+
+            -- Attempt to hold position if going slow, or on autopilot
+            if belowVelThreshold or autopilot then
+                local posTargVec = {{xHold - x}, {zHold - z}}
+                local coordTransformMat = { {math.cos(headingRad), math.sin(headingRad)}, {-math.sin(headingRad), math.cos(headingRad)} }
+
+                local posInShipCoords = multiplyMatrices(coordTransformMat, posTargVec)
+                lateralError = posInShipCoords[2][1]
+                longError = posInShipCoords[1][1]
+
+                lateralThrust = -lateralPosPID:update(0, lateralError, dt)
+                longThrust = -longPosPID:update(0, longError, dt)
+
+                log(string.format("lat,long thrusts: %.2f, %.2f", lateralThrust, longThrust))
+
+                steerFLVal = steerFLVal + lateralThrust
+                steerBLVal = steerBLVal + lateralThrust
+                steerFRVal = steerFRVal - lateralThrust
+                steerBRVal = steerBRVal - lateralThrust
+
+                goVal = longThrust/3
+                retroVal = -longThrust
+            else
+                -- Otherwise apply braking forces to slow down
+                if math.abs(lateralVelocity) > velocityThreshold then
+                    lateralSign = lateralVelocity/math.abs(lateralVelocity)
+                    steerFLVal = steerFLVal - (8 * lateralSign)
+                    steerBLVal = steerBLVal - (8 * lateralSign)
+                    steerFRVal = steerFRVal + (8 * lateralSign)
+                    steerBRVal = steerBRVal + (8 * lateralSign)
+                end
+
+                if math.abs(longVelocity) > velocityThreshold then
+                    longSign = longVelocity /math.abs(longVelocity)
+                    goVal = -5 * longSign
+                    retroVal = 15 * longSign
+                end
+            end
+        end
+
+        -- PITCH / ROLL STABILIZATION
+        local initThrust = hoverThrust + altThrust
+        local rollThrust = rollPID:update(0, roll, dt)
+        local pitchThrust = pitchPID:update(0, pitch, dt)
+
+        FLVal = round(initThrust + rollThrust - pitchThrust)
+        FRVal = round(initThrust - rollThrust - pitchThrust)
+        BRVal = round(initThrust - rollThrust + pitchThrust)
+        BLVal = round(initThrust + rollThrust + pitchThrust)
+
+
+        if powered == false then
+            steerFLVal = 0
+            steerFRVal = 0
+            steerBLVal = 0
+            steerBRVal = 0
+            FLVal = 0
+            FRVal = 0
+            BLVal = 0
+            BRVal = 0
+            goVal = 0
+            retroVal = 0
+        end
+
+        log(string.format("Heading: %.2f->(%.2f)", headingDeg, headingHold))
+        log(string.format("Velocity (lat,vert,long): (%.2f, %.2f, %.2f)", lateralVel.getVelocity(), altVel.getVelocity(), longVel.getVelocity()))
+        log(string.format("Angular Velocity: %.2f", rotVelocity))
+        log(string.format("(Steer) FL: %d, FR: %d, BL: %d, BR: %d", steerFLVal, steerFRVal, steerBLVal, steerBRVal))
+        log(string.format("Acceleration: %d, Retro: %d", goVal, retroVal))
+
+        log(string.format("Angles (pitch,roll): %.2f, %.2f", pitch, roll))
+        log(string.format("SThrusts (pitch,roll): %.2f, %.2f", pitchThrust, rollThrust))
+        log(string.format("Altitude: %d->(%d). Thrust: %.2f", alt, altHold, altThrust))
+        log(string.format("FL: %d, FR: %d, BR: %d, BL: %d", FLVal, FRVal, BRVal, BLVal))
+        --log(string.format("Tank fill: %.2f B | %.2f%%", T.total, T.total/T.capacity * 100))
+        --log(string.format("Drain rate %.2f B/s", T.drainRate))
+        log(string.format("Position: (%.2f, %.2f, %.2f)", x, y, z))
+        log(string.format("Loop time: %.3f", dt))
+
+        tasks = {
+            function()
+                xtemp,ytemp,ztemp = gps.locate()
+                if xtemp ~= nil and ytemp ~= nil and ztemp ~= nil then
+                    x,y,z = xtemp,ytemp,ztemp
+                end
+            end,
+            function() steerFL.setPower(steerFLVal) end,
+            function() steerFR.setPower(steerFRVal) end,
+            function() steerBR.setPower(steerBRVal) end,
+            function() steerBL.setPower(steerBLVal) end,
+        }
+        for _, v in ipairs(FL) do
+            table.insert(tasks, function() v.setPower(FLVal) end)
+        end
+        for _, v in ipairs(FR) do
+            table.insert(tasks, function() v.setPower(FRVal) end)
+        end
+        for _, v in ipairs(BR) do
+            table.insert(tasks, function() v.setPower(BRVal) end)
+        end
+        for _, v in ipairs(BL) do
+            table.insert(tasks, function() v.setPower(BLVal) end)
+        end
+        for _, v in ipairs(go) do
+            table.insert(tasks, function() v.setPower(goVal) end)
+        end
+        for _, v in ipairs(retro) do
+            table.insert(tasks, function() v.setPower(retroVal) end)
+        end
+        parallel.waitForAll(
+                table.unpack(tasks)
+        )
+
+        local endTime = os.clock()
+        dt = endTime-startTime
+    end
+end
+
+parallel.waitForAll(mainLoop)
