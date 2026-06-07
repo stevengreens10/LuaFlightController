@@ -25,12 +25,35 @@ local link = {
         drainRate = 0,        -- B/s
         pitch     = 0,        -- degrees
         roll      = 0,        -- degrees
+
+        -- Current hold setpoints + whether the controller is actively driving
+        -- thrusters to hold each one (i.e. the PID branch is running).
+        holds = {
+            altTarget     = 0, altActive = false,   -- altitude
+            headingTarget = 0, rotActive = false,   -- heading / rotation
+            posX = 0, posZ = 0, posActive = false,  -- horizontal position
+        },
+
+        -- Live measured state, so the console can show deviation from target.
+        current = {
+            alt     = 0,        -- altitude
+            heading = 0,        -- degrees
+            x = 0, z = 0,       -- horizontal position
+        },
     },
 
     -- Console -> flight controller -------------------------------------------
     command = {
         autopilot = false,    -- engage flag (only acted on when target ~= nil)
         target    = nil,      -- { x =, y =, z = } destination, or nil
+
+        -- Hold-mode switches from the Control tab. stable.lua maps these onto
+        -- posStable / rotStable / brakeDamp each loop.
+        modes = {
+            posHold   = true,   -- horizontal position hold
+            rotHold   = true,   -- heading hold
+            brakeDamp = true,   -- velocity braking when over speed threshold
+        },
 
         -- PID gains, keyed by the GUI's loop names. stable.lua adopts these
         -- whenever pidEpoch changes (bumped by gui.lua on save / startup).

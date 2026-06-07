@@ -227,8 +227,96 @@ local function refreshStatus()
     drainLabel:setText(string.format("Drain rate: %.2f B/s", tank.drainRate))
 end
 
+-- Hold panel (right column): current vs target for each held axis. The LED
+-- shows whether the controller is actively holding, and the current value is
+-- tinted by how far it has deviated from the setpoint.
+statusTab:addLabel({ x = 36, y = 2, text = "Hold  now/tgt", foreground = colors.cyan })
+statusTab:addLabel({ x = 36, y = 3, text = "Alt", foreground = colors.white })
+statusTab:addLabel({ x = 36, y = 4, text = "Rot", foreground = colors.white })
+statusTab:addLabel({ x = 36, y = 5, text = "Pos", foreground = colors.white })
+
+local holdLed = {
+    alt = statusTab:addLabel({ x = 40, y = 3, text = "  ", background = colors.gray }),
+    rot = statusTab:addLabel({ x = 40, y = 4, text = "  ", background = colors.gray }),
+    pos = statusTab:addLabel({ x = 40, y = 5, text = "  ", background = colors.gray }),
+}
+local altVal = statusTab:addLabel({ x = 43, y = 3, text = "-", foreground = colors.lightGray })
+local rotVal = statusTab:addLabel({ x = 43, y = 4, text = "-", foreground = colors.lightGray })
+local posNow = statusTab:addLabel({ x = 43, y = 5, text = "-", foreground = colors.lightGray })
+local posTgt = statusTab:addLabel({ x = 43, y = 6, text = "-",  foreground = colors.gray })
+statusTab:addLabel({ x = 36, y = 8, text = "green=holding", foreground = colors.gray })
+
+local function roundInt(v) return math.floor(v + 0.5) end
+
+local function devColor(dev, warn, bad)
+    if dev >= bad then return colors.red
+    elseif dev >= warn then return colors.orange
+    else return colors.lime end
+end
+
+local function angDiff(a, b)
+    local d = (a - b) % 360
+    if d > 180 then d = d - 360 end
+    return math.abs(d)
+end
+
+local function refreshHolds()
+    local hd, cu = link.telemetry.holds, link.telemetry.current
+
+    holdLed.alt:setBackground(hd.altActive and colors.lime or colors.gray)
+    holdLed.rot:setBackground(hd.rotActive and colors.lime or colors.gray)
+    holdLed.pos:setBackground(hd.posActive and colors.lime or colors.gray)
+
+    altVal:setText(string.format("%d/%d", roundInt(cu.alt), roundInt(hd.altTarget)))
+    altVal:setForeground(devColor(math.abs(cu.alt - hd.altTarget), 5, 20))
+
+    rotVal:setText(string.format("%d/%d", roundInt(cu.heading), roundInt(hd.headingTarget)))
+    rotVal:setForeground(devColor(angDiff(cu.heading, hd.headingTarget), 5, 20))
+
+    posNow:setText(string.format("%d,%d", roundInt(cu.x), roundInt(cu.z)))
+    local dx, dz = cu.x - hd.posX, cu.z - hd.posZ
+    posNow:setForeground(devColor(math.sqrt(dx * dx + dz * dz), 5, 25))
+    posTgt:setText(string.format(">%d,%d", roundInt(hd.posX), roundInt(hd.posZ)))
+end
+
 -- ============================================================================
--- TAB 2: ATTITUDE
+-- TAB 2: CONTROL  (hold-mode switches)
+-- ============================================================================
+local ctrlTab = tabs:newTab("Control")
+ctrlTab:addLabel({ x = 2, y = 1, text = "Flight hold modes", foreground = colors.cyan })
+
+local modeDefs = {
+    { key = "posHold",   label = "Positional hold" },
+    { key = "rotHold",   label = "Rotational hold" },
+    { key = "brakeDamp", label = "Brake dampening" },
+}
+local modeBtns, modeLabel = {}, {}
+
+local function refreshModeBtn(key)
+    local on = link.command.modes[key]
+    modeBtns[key]:setText(string.format(" %-16s%s ", modeLabel[key] .. ":", on and "ON " or "OFF"))
+    if on then modeBtns[key]:setBackground(colors.lime); modeBtns[key]:setForeground(colors.black)
+    else       modeBtns[key]:setBackground(colors.gray); modeBtns[key]:setForeground(colors.lightGray) end
+end
+
+for i, d in ipairs(modeDefs) do
+    modeLabel[d.key] = d.label
+    modeBtns[d.key] = ctrlTab:addButton({
+        x = 2, y = 1 + i * 2, width = 24, height = 1, text = "",
+        background = colors.gray, foreground = colors.white,
+    }):onClick(function()
+        link.command.modes[d.key] = not link.command.modes[d.key]
+        refreshModeBtn(d.key)
+    end)
+end
+
+ctrlTab:addLabel({ x = 2, y = 9,  text = "Off disables that hold loop.", foreground = colors.gray })
+ctrlTab:addLabel({ x = 2, y = 10, text = "Autopilot forces pos + rot on.", foreground = colors.gray })
+
+for _, d in ipairs(modeDefs) do refreshModeBtn(d.key) end
+
+-- ============================================================================
+-- TAB 3: ATTITUDE
 -- ============================================================================
 local attTab = tabs:newTab("Attitude")
 attTab:addLabel({ x = 2, y = 1, text = "Artificial horizon (degrees)", foreground = colors.cyan })
@@ -276,7 +364,7 @@ local function refreshAttitude()
 end
 
 -- ============================================================================
--- TAB 3: AUTOPILOT  (touch-only edit flow)
+-- TAB 4: AUTOPILOT  (touch-only edit flow)
 --   Screens (one shown at a time, others parked off-screen):
 --     nav   : pick a destination, engage autopilot
 --     list  : tap a row to edit it; Add / Save / Done
@@ -623,7 +711,7 @@ end
 showApScreen("nav")
 
 -- ============================================================================
--- TAB 4: TUNING  (touch steppers)
+-- TAB 5: TUNING  (touch steppers)
 -- ============================================================================
 local tuneTab = tabs:newTab("Tuning")
 tuneTab:addLabel({ x = 2, y = 1, text = "PID tuning  (* = unsaved)", foreground = colors.cyan })
@@ -761,6 +849,7 @@ local function refreshFromTelemetry()
     attitude.pitch = t.pitch
     attitude.roll  = t.roll
     refreshStatus()
+    refreshHolds()
     refreshAttitude()
 end
 

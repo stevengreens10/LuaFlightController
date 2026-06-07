@@ -92,8 +92,36 @@ local guiPids = {
 }
 local appliedPidEpoch = -1
 
+-- Autopilot transit profile --------------------------------------------------
+local SAFE_Y        = 400   -- climb to this altitude before cruising to target
+local ARRIVE_RADIUS = 5     -- horizontal blocks from target that counts as arrived
+local ALT_TOL       = 3     -- altitude tolerance for "reached safe level"
+
+apPhase  = "idle"           -- idle | climb | cruise | descend (global for logging)
+local apTarget = nil        -- destination currently being flown to
+
+local function sameTarget(a, b)
+    return a and b and a.x == b.x and a.y == b.y and a.z == b.z
+end
+
+-- Point the ship's nose from its current position toward the target. Matches
+-- the heading convention used by the position transform: ship-forward points in
+-- world direction (cos h, sin h) over (x, z), and headingDeg = deg(h) + 90.
+local function aimAtTarget(t)
+    local desiredRad = math.atan(t.z - z, t.x - x)
+    headingHold = (math.deg(desiredRad) + 90) % 360
+end
+
+-- (Re)start the climb -> cruise -> descend sequence toward a target.
+local function beginAutopilot(t)
+    apTarget = { x = t.x, y = t.y, z = t.z }
+    aimAtTarget(apTarget)       -- 1. turn to face the destination
+    xHold, zHold = x, z         --    hold current position while we climb
+    apPhase = "climb"           -- 2. go up to the safe cruise altitude first
+end
+
 -- Pull the latest commands from the touch console (PID gains + autopilot).
-local function applyGuiCommands()
+local function applyGuiCommands(curAlt)
     local cmd = link.command
 
     -- Adopt new PID gains only when the console bumps the epoch.
@@ -105,11 +133,52 @@ local function applyGuiCommands()
         appliedPidEpoch = cmd.pidEpoch
     end
 
-    -- Engage autopilot toward the selected waypoint (needs both flag + target).
+    -- Hold-mode switches from the Control tab.
+    posStable = cmd.modes.posHold
+    rotStable = cmd.modes.rotHold
+    brakeDamp = cmd.modes.brakeDamp
+
     autopilot = cmd.autopilot and cmd.target ~= nil
-    if autopilot then
-        xHold, zHold = cmd.target.x, cmd.target.z
-        altHold      = cmd.target.y
+
+    if not autopilot then
+        -- On disengage, freeze where we are so the ship just holds position.
+        if apPhase ~= "idle" then
+            if x ~= nil and z ~= nil then xHold, zHold = x, z end
+            altHold     = curAlt
+            headingHold = headingDeg
+        end
+        apPhase, apTarget = "idle", nil
+        return
+    end
+
+    -- Need a GPS fix before we can take a bearing or freeze a start point.
+    if x == nil or z == nil then return end
+
+    -- (Re)start the sequence on engage, or when the target moves mid-flight.
+    if apPhase == "idle" or not sameTarget(apTarget, cmd.target) then
+        beginAutopilot(cmd.target)
+    end
+
+    -- The phases cascade: a single call can advance more than one stage.
+    if apPhase == "climb" then
+        altHold = SAFE_Y                          -- 2. climb to safe altitude
+        if curAlt >= SAFE_Y - ALT_TOL then
+            apPhase = "cruise"
+        end
+    end
+
+    if apPhase == "cruise" then
+        altHold = SAFE_Y
+        xHold, zHold = apTarget.x, apTarget.z     -- 3. navigate to destination
+        local dx, dz = apTarget.x - x, apTarget.z - z
+        if dx * dx + dz * dz <= ARRIVE_RADIUS * ARRIVE_RADIUS then
+            apPhase = "descend"
+        end
+    end
+
+    if apPhase == "descend" then
+        xHold, zHold = apTarget.x, apTarget.z     -- 4. drop to the waypoint's Y
+        altHold = apTarget.y
     end
 end
 
@@ -181,7 +250,7 @@ local function getHeadingDeg()
 end
 
 local dt = 0.050
-local altHold = altSensor.getHeight()
+altHold = altSensor.getHeight()   -- global: also written by applyGuiCommands()
 manualAlt = false
 manualPos = false
 manualRot = false
@@ -198,6 +267,7 @@ autopilot = false
 
 rotStable = true
 posStable = true
+brakeDamp = true
 
 function mainLoop()
     while true do
@@ -210,8 +280,6 @@ end
 
 function flightLoop()
     while true do
-
-        applyGuiCommands()
 
         term.clear()
         term.setCursorPos(1, 1)
@@ -230,12 +298,19 @@ function flightLoop()
         headingRad = getHeadingRad()
         headingDeg = getHeadingDeg()
 
+        applyGuiCommands(alt)
+
         goVal = 0
         retroVal = 0
         steerFLVal = 0
         steerBLVal = 0
         steerFRVal = 0
         steerBRVal = 0
+
+        -- whether each hold loop actually drives thrusters this tick
+        altHoldActive = false
+        rotHoldActive = false
+        posHoldActive = false
 
         local powered = controlRelay.getInput("front")
         leftLateral = controlRelay.getAnalogInput("left")
@@ -268,8 +343,11 @@ function flightLoop()
             end
             if belowAltVelThreshold then
                 altThrust = altPID:update(altHold, alt, dt)
-            else
+                altHoldActive = true
+            elseif brakeDamp then
                 altThrust = -2 * (altVelocity/math.abs(altVelocity))
+            else
+                altThrust = 0
             end
         end
 
@@ -281,7 +359,7 @@ function flightLoop()
             steerFRVal = leftSteer
             steerBRVal = rightSteer
             steerBLVal = leftSteer
-        elseif rotStable then
+        elseif rotStable or autopilot then
             belowRotVelThreshold = math.abs(rotVelocity) < rotVelocityThreshold
 
             -- Update heading hold if below speed threshold and not autopilot
@@ -293,6 +371,7 @@ function flightLoop()
             -- Attempt to hold rotation if going slow, or on autopilot
             if belowRotVelThreshold or autopilot then
                 headingThrust = headingPID:update(headingHold, headingDeg, dt)
+                rotHoldActive = true
 
                 log(string.format("Heading thrust: %.2f", headingThrust))
 
@@ -301,7 +380,7 @@ function flightLoop()
                 steerFRVal = steerFRVal - headingThrust
                 steerBRVal = steerBRVal + headingThrust
 
-            else
+            elseif brakeDamp then
                 -- Otherwise apply braking forces to slow rotation
                 rotVelSign = rotVelocity/math.abs(rotVelocity)
                 steerFLVal = steerFLVal - (8 * rotVelSign)
@@ -322,7 +401,7 @@ function flightLoop()
 
             goVal = accelerate
             retroVal = brake
-        elseif posStable then
+        elseif posStable or autopilot then
             belowVelThreshold = math.abs(lateralVelocity) < velocityThreshold and math.abs(longVelocity) < velocityThreshold
             -- Update position hold if below speed threshold and not autopilot
             if manualPos and belowVelThreshold and not autopilot then
@@ -344,6 +423,7 @@ function flightLoop()
 
                 lateralThrust = -lateralPosPID:update(0, lateralError, dt)
                 longThrust = -longPosPID:update(0, longError, dt)
+                posHoldActive = true
 
                 log(string.format("lat,long thrusts: %.2f, %.2f", lateralThrust, longThrust))
 
@@ -352,9 +432,9 @@ function flightLoop()
                 steerFRVal = steerFRVal - lateralThrust
                 steerBRVal = steerBRVal - lateralThrust
 
-                goVal = longThrust/2
+                goVal = longThrust/3
                 retroVal = -longThrust
-            else
+            elseif brakeDamp then
                 -- Otherwise apply braking forces to slow down
                 if math.abs(lateralVelocity) > velocityThreshold then
                     lateralSign = lateralVelocity/math.abs(lateralVelocity)
@@ -396,6 +476,7 @@ function flightLoop()
             retroVal = 0
         end
 
+        log(string.format("Autopilot: %s", autopilot and apPhase or "off"))
         log(string.format("Heading: %.2f->(%.2f)", headingDeg, headingHold))
         log(string.format("Velocity (lat,vert,long): (%.2f, %.2f, %.2f)", lateralVel.getVelocity(), altVel.getVelocity(), longVel.getVelocity()))
         log(string.format("Angular Velocity: %.2f", rotVelocity))
@@ -421,6 +502,19 @@ function flightLoop()
         link.telemetry.drainRate = (T and T.drainRate) or 0
         link.telemetry.pitch     = pitch
         link.telemetry.roll      = roll
+
+        link.telemetry.holds.altTarget     = altHold
+        link.telemetry.holds.headingTarget = headingHold
+        link.telemetry.holds.posX          = xHold
+        link.telemetry.holds.posZ          = zHold
+        link.telemetry.holds.altActive     = altHoldActive
+        link.telemetry.holds.rotActive     = rotHoldActive
+        link.telemetry.holds.posActive     = posHoldActive
+
+        link.telemetry.current.alt     = alt
+        link.telemetry.current.heading = headingDeg
+        link.telemetry.current.x       = x or link.telemetry.current.x
+        link.telemetry.current.z       = z or link.telemetry.current.z
 
         tasks = {
             function()

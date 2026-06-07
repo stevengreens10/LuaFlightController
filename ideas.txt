@@ -1,0 +1,5 @@
+- ROLF WANT DING
+- Sub-waypoint routes
+- Time delay for setting hold points
+- Come to stop before last phase of autopilot
+- Lever for control strength
